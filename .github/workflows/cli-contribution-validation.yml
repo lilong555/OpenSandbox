@@ -1,0 +1,92 @@
+name: CLI contribution validation
+run-name: CLI output streams at ${{ inputs.target_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Contribution commit to validate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.11']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.target_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v7
+      - name: Install locked dependencies
+        working-directory: cli
+        run: uv sync --frozen
+      - name: Verify source and CLI
+        working-directory: cli
+        run: |
+          mkdir -p ../evidence
+          git rev-parse HEAD > ../evidence/commit.txt
+          uv run --frozen ruff check
+          uv run --frozen pyright
+          uv run --frozen pytest tests/ --junitxml=../evidence/fixed.xml
+      - name: Prove regression on original source
+        working-directory: cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_file=src/opensandbox_cli/commands/command.py
+          trap 'git restore -- "$source_file"' EXIT
+          git show "HEAD^:cli/$source_file" > "$source_file"
+          set +e
+          uv run --frozen pytest tests/test_commands.py -k 'stderr_only_run or streams_without_buffering' --junitxml=../evidence/baseline.xml > ../evidence/baseline.log 2>&1
+          result=$?
+          set -e
+          cat ../evidence/baseline.log
+          test "$result" -eq 1
+          uv run --frozen python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse('../evidence/baseline.xml').findall('.//testcase')
+          assert len(cases) == 5, len(cases)
+          assert sum(case.find('failure') is not None for case in cases) == 3
+          assert all(case.find('error') is None and case.find('skipped') is None for case in cases)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cli-evidence-python-${{ matrix.python }}
+          path: evidence/
+          retention-days: 14
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build documentation
+        working-directory: docs
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm docs:build
