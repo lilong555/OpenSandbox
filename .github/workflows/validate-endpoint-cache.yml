@@ -1,6 +1,8 @@
 name: Validate Python endpoint cache isolation
 
 on:
+  push:
+    branches: [validation/python-endpoint-cache-20261209]
   workflow_dispatch:
     inputs:
       source_sha:
@@ -29,12 +31,12 @@ jobs:
         shell: bash
         working-directory: sdks/sandbox/python
     env:
-      BASE_SHA: ${{ inputs.base_sha }}
-      SOURCE_SHA: ${{ inputs.source_sha }}
+      BASE_SHA: ${{ inputs.base_sha || 'f33fc3a8c9944d737bf675cea91827010dd3f29e' }}
+      SOURCE_SHA: ${{ inputs.source_sha || '24ebccc990ef2380d0fdb1e283b6228b42a30a69' }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ inputs.source_sha || '24ebccc990ef2380d0fdb1e283b6228b42a30a69' }}
           fetch-depth: 2
       - uses: actions/setup-python@v6
         with:
@@ -103,7 +105,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ inputs.source_sha || '24ebccc990ef2380d0fdb1e283b6228b42a30a69' }}
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
