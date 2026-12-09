@@ -1,0 +1,118 @@
+name: Validate Python endpoint cache isolation
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact production commit to test
+        required: true
+        default: "24ebccc990ef2380d0fdb1e283b6228b42a30a69"
+      base_sha:
+        description: Unmodified production baseline
+        required: true
+        default: "f33fc3a8c9944d737bf675cea91827010dd3f29e"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11"]
+    defaults:
+      run:
+        shell: bash
+        working-directory: sdks/sandbox/python
+    env:
+      BASE_SHA: ${{ inputs.base_sha }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v7
+      - name: Install dependencies and record source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p reports
+          git rev-parse HEAD > reports/source-commit.txt
+          uv sync --frozen
+          uv run --frozen python -c 'import sys, opensandbox.adapters.endpoint_cache as m; print(sys.version); print(m.__file__)' | tee reports/environment.txt
+      - name: Reproduce against baseline
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          cache_file=src/opensandbox/adapters/endpoint_cache.py
+          cp "$cache_file" "$RUNNER_TEMP/fixed_cache.py"
+          git show "$BASE_SHA:sdks/sandbox/python/$cache_file" > "$RUNNER_TEMP/baseline_cache.py"
+          cp "$RUNNER_TEMP/baseline_cache.py" "$cache_file"
+          set +e
+          uv run --frozen pytest tests/test_endpoint_cache.py -q --junitxml=reports/baseline.xml > reports/baseline.log 2>&1
+          baseline_status=$?
+          set -e
+          cp "$RUNNER_TEMP/fixed_cache.py" "$cache_file"
+          cat reports/baseline.log
+          test "$baseline_status" = 1
+          uv run --frozen python - <<'PYTEST'
+          from xml.etree import ElementTree as E
+          root = E.parse("reports/baseline.xml").getroot()
+          cases = list(root.iter("testcase"))
+          failures = [c for c in cases if c.find("failure") is not None]
+          errors = [c for c in cases if c.find("error") is not None]
+          assert len(cases) == 27 and len(failures) == 7 and not errors, (len(cases),len(failures),len(errors))
+          print("Baseline: 7 regression failures, 20 passing controls")
+          PYTEST
+      - name: Public SDK and HTTP reproduction
+        run: |
+          set -euo pipefail
+          echo 'aW1wb3J0IGFzeW5jaW8KaW1wb3J0IGltcG9ydGxpYi51dGlsCmltcG9ydCBqc29uCmltcG9ydCBvcwppbXBvcnQgdGhyZWFkaW5nCmZyb20gY29sbGVjdGlvbnMgaW1wb3J0IENvdW50ZXIKZnJvbSBodHRwLnNlcnZlciBpbXBvcnQgQmFzZUhUVFBSZXF1ZXN0SGFuZGxlciwgVGhyZWFkaW5nSFRUUFNlcnZlcgoKZnJvbSBvcGVuc2FuZGJveCBpbXBvcnQgU2FuZGJveCwgU2FuZGJveFN5bmMKZnJvbSBvcGVuc2FuZGJveC5jb25maWcgaW1wb3J0IENvbm5lY3Rpb25Db25maWcKZnJvbSBvcGVuc2FuZGJveC5jb25maWcuY29ubmVjdGlvbl9zeW5jIGltcG9ydCBDb25uZWN0aW9uQ29uZmlnU3luYwoKaWYgb3MuZW52aXJvbi5nZXQoIkJBU0VMSU5FX0NBQ0hFX01PRFVMRSIpOgogICAgaW1wb3J0IG9wZW5zYW5kYm94LmFkYXB0ZXJzLmVuZHBvaW50X2NhY2hlIGFzIGluc3RhbGxlZAogICAgc3BlYyA9IGltcG9ydGxpYi51dGlsLnNwZWNfZnJvbV9maWxlX2xvY2F0aW9uKCJiYXNlbGluZV9jYWNoZSIsIG9zLmVudmlyb25bIkJBU0VMSU5FX0NBQ0hFX01PRFVMRSJdKQogICAgYmFzZWxpbmUgPSBpbXBvcnRsaWIudXRpbC5tb2R1bGVfZnJvbV9zcGVjKHNwZWMpCiAgICBzcGVjLmxvYWRlci5leGVjX21vZHVsZShiYXNlbGluZSkKICAgIGluc3RhbGxlZC5FbmRwb2ludENhY2hlID0gYmFzZWxpbmUuRW5kcG9pbnRDYWNoZQogICAgaW5zdGFsbGVkLkFzeW5jRW5kcG9pbnRDYWNoZSA9IGJhc2VsaW5lLkFzeW5jRW5kcG9pbnRDYWNoZQoKY2FsbHMgPSBDb3VudGVyKCkKCmNsYXNzIEhhbmRsZXIoQmFzZUhUVFBSZXF1ZXN0SGFuZGxlcik6CiAgICBkZWYgZG9fR0VUKHNlbGYpOgogICAgICAgIGNhbGxzW3NlbGYucGF0aF0gKz0gMQogICAgICAgIHBheWxvYWQgPSBqc29uLmR1bXBzKHsiZW5kcG9pbnQiOiAidHJ1c3RlZC5pbnZhbGlkOjgwODAiLCAiaGVhZGVycyI6IHsiWC1Sb3V0ZSI6ICJvcmlnaW5hbCJ9fSkuZW5jb2RlKCkKICAgICAgICBzZWxmLnNlbmRfcmVzcG9uc2UoMjAwKQogICAgICAgIHNlbGYuc2VuZF9oZWFkZXIoIkNvbnRlbnQtVHlwZSIsICJhcHBsaWNhdGlvbi9qc29uIikKICAgICAgICBzZWxmLnNlbmRfaGVhZGVyKCJDb250ZW50LUxlbmd0aCIsIHN0cihsZW4ocGF5bG9hZCkpKQogICAgICAgIHNlbGYuZW5kX2hlYWRlcnMoKQogICAgICAgIHNlbGYud2ZpbGUud3JpdGUocGF5bG9hZCkKCiAgICBkZWYgbG9nX21lc3NhZ2Uoc2VsZiwgKmFyZ3MpOgogICAgICAgIHBhc3MKCnNlcnZlciA9IFRocmVhZGluZ0hUVFBTZXJ2ZXIoKCIxMjcuMC4wLjEiLCAwKSwgSGFuZGxlcikKdGhyZWFkID0gdGhyZWFkaW5nLlRocmVhZCh0YXJnZXQ9c2VydmVyLnNlcnZlX2ZvcmV2ZXIsIGRhZW1vbj1UcnVlKQp0aHJlYWQuc3RhcnQoKQpkb21haW4gPSBmIjEyNy4wLjAuMTp7c2VydmVyLnNlcnZlcl9wb3J0fSIKCgpkZWYgY2hhbmdlX2FuZF9jaGVjayhmaXJzdCwgc2Vjb25kKToKICAgIHJldHVybiBzZWNvbmQuZW5kcG9pbnQgPT0gInRydXN0ZWQuaW52YWxpZDo4MDgwIiBhbmQgc2Vjb25kLmhlYWRlcnMgPT0geyJYLVJvdXRlIjogIm9yaWdpbmFsIn0KCgpkZWYgY2hlY2tfc3luYygpOgogICAgc2FuZGJveCA9IFNhbmRib3hTeW5jLmNvbm5lY3QoInN5bmMtc2FuZGJveCIsIGNvbm5lY3Rpb25fY29uZmlnPUNvbm5lY3Rpb25Db25maWdTeW5jKGRvbWFpbj1kb21haW4sIHJldHJ5X2VuYWJsZWQ9RmFsc2UpLCBza2lwX2hlYWx0aF9jaGVjaz1UcnVlKQogICAgdHJ5OgogICAgICAgIGZpcnN0ID0gc2FuZGJveC5nZXRfZW5kcG9pbnQoODA4MCkKICAgICAgICBmaXJzdC5lbmRwb2ludCA9ICJjYWxsZXIuaW52YWxpZDo4MDgwIgogICAgICAgIGZpcnN0LmhlYWRlcnNbIlgtUm91dGUiXSA9ICJjYWxsZXIiCiAgICAgICAgc2Vjb25kID0gc2FuZGJveC5nZXRfZW5kcG9pbnQoODA4MCkKICAgICAgICBpc29sYXRlZCA9IGNoYW5nZV9hbmRfY2hlY2soZmlyc3QsIHNlY29uZCkKICAgICAgICBjb3VudCA9IHN1bSh2IGZvciBwLCB2IGluIGNhbGxzLml0ZW1zKCkgaWYgIi9zeW5jLXNhbmRib3gvZW5kcG9pbnRzLzgwODAiIGluIHApCiAgICAgICAgcHJpbnQoanNvbi5kdW1wcyh7Im1vZGUiOiAic3luYyIsICJpc29sYXRlZCI6IGlzb2xhdGVkLCAiZW5kcG9pbnQiOiBzZWNvbmQuZW5kcG9pbnQsICJoZWFkZXJzIjogc2Vjb25kLmhlYWRlcnMsICJsb29rdXBfcmVxdWVzdHMiOiBjb3VudH0pKQogICAgICAgIGFzc2VydCBjb3VudCA9PSAxCiAgICAgICAgYXNzZXJ0IGlzb2xhdGVkID09IChub3QgYm9vbChvcy5lbnZpcm9uLmdldCgiQkFTRUxJTkVfQ0FDSEVfTU9EVUxFIikpKQogICAgZmluYWxseToKICAgICAgICBzYW5kYm94LmNsb3NlKCkKCgphc3luYyBkZWYgY2hlY2tfYXN5bmMoKToKICAgIHNhbmRib3ggPSBhd2FpdCBTYW5kYm94LmNvbm5lY3QoImFzeW5jLXNhbmRib3giLCBjb25uZWN0aW9uX2NvbmZpZz1Db25uZWN0aW9uQ29uZmlnKGRvbWFpbj1kb21haW4sIHJldHJ5X2VuYWJsZWQ9RmFsc2UpLCBza2lwX2hlYWx0aF9jaGVjaz1UcnVlKQogICAgdHJ5OgogICAgICAgIGZpcnN0ID0gYXdhaXQgc2FuZGJveC5nZXRfZW5kcG9pbnQoODA4MCkKICAgICAgICBmaXJzdC5lbmRwb2ludCA9ICJjYWxsZXIuaW52YWxpZDo4MDgwIgogICAgICAgIGZpcnN0LmhlYWRlcnNbIlgtUm91dGUiXSA9ICJjYWxsZXIiCiAgICAgICAgc2Vjb25kID0gYXdhaXQgc2FuZGJveC5nZXRfZW5kcG9pbnQoODA4MCkKICAgICAgICBpc29sYXRlZCA9IGNoYW5nZV9hbmRfY2hlY2soZmlyc3QsIHNlY29uZCkKICAgICAgICBjb3VudCA9IHN1bSh2IGZvciBwLCB2IGluIGNhbGxzLml0ZW1zKCkgaWYgIi9hc3luYy1zYW5kYm94L2VuZHBvaW50cy84MDgwIiBpbiBwKQogICAgICAgIHByaW50KGpzb24uZHVtcHMoeyJtb2RlIjogImFzeW5jIiwgImlzb2xhdGVkIjogaXNvbGF0ZWQsICJlbmRwb2ludCI6IHNlY29uZC5lbmRwb2ludCwgImhlYWRlcnMiOiBzZWNvbmQuaGVhZGVycywgImxvb2t1cF9yZXF1ZXN0cyI6IGNvdW50fSkpCiAgICAgICAgYXNzZXJ0IGNvdW50ID09IDEKICAgICAgICBhc3NlcnQgaXNvbGF0ZWQgPT0gKG5vdCBib29sKG9zLmVudmlyb24uZ2V0KCJCQVNFTElORV9DQUNIRV9NT0RVTEUiKSkpCiAgICBmaW5hbGx5OgogICAgICAgIGF3YWl0IHNhbmRib3guY2xvc2UoKQoKCnRyeToKICAgIGNoZWNrX3N5bmMoKQogICAgYXN5bmNpby5ydW4oY2hlY2tfYXN5bmMoKSkKZmluYWxseToKICAgIHNlcnZlci5zaHV0ZG93bigpCiAgICBzZXJ2ZXIuc2VydmVyX2Nsb3NlKCkKICAgIHRocmVhZC5qb2luKCkK' | base64 --decode > "$RUNNER_TEMP/public_endpoint.py"
+          BASELINE_CACHE_MODULE="$RUNNER_TEMP/baseline_cache.py" uv run --frozen python "$RUNNER_TEMP/public_endpoint.py" | tee reports/baseline-public.jsonl
+          uv run --frozen python "$RUNNER_TEMP/public_endpoint.py" | tee reports/fixed-public.jsonl
+      - name: Generate SDK APIs
+        run: uv run --frozen python scripts/generate_api.py
+      - name: Lint and type checks
+        run: |
+          set -euo pipefail
+          uv run --frozen ruff check | tee reports/ruff.log
+          uv run --frozen pyright | tee reports/pyright.log
+      - name: Complete Python SDK tests
+        run: |
+          set -euo pipefail
+          uv run --frozen pytest tests/ -q --junitxml=reports/sdk.xml | tee reports/sdk.log
+          git diff --exit-code -- src/opensandbox/adapters/endpoint_cache.py tests/test_endpoint_cache.py
+          sha256sum src/opensandbox/adapters/endpoint_cache.py tests/test_endpoint_cache.py > reports/sources.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: endpoint-cache-python-${{ matrix.python }}
+          path: sdks/sandbox/python/reports/
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_sha }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+      - name: Build docs
+        working-directory: docs
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm docs:build
