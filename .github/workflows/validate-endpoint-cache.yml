@@ -1,7 +1,6 @@
 name: Go code execution validation
 on:
-  push:
-    branches: [validation/go-stream-3589-20261212]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
